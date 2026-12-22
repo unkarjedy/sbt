@@ -79,11 +79,13 @@ private[util] final class InputTestFixture extends AutoCloseable {
    * @param input controllable underlying source
    * @param expectedFailure deliberate source error, excluded from unexpected producer failures
    * @param demand replaceable queue for observing or gating source-read admission
+   * @param onRead hook before read ownership, used to signal a reader queued behind another
    */
   def stream(
       input: InputStream,
       expectedFailure: Throwable = null,
-      demand: LinkedBlockingQueue[Unit] = new LinkedBlockingQueue[Unit]
+      demand: LinkedBlockingQueue[Unit] = new LinkedBlockingQueue[Unit],
+      onRead: () => Unit = () => ()
   ): Terminal.WriteableInputStream = {
     val finished = gate()
     val executor = new ThreadPoolExecutor(
@@ -109,7 +111,12 @@ private[util] final class InputTestFixture extends AutoCloseable {
             throw error
         }
     }
-    val result = new Terminal.WriteableInputStream(source, "test", executor, demand)
+    val result = new Terminal.WriteableInputStream(source, "test", executor, demand) {
+      override def read(): Int = {
+        onRead()
+        super.read()
+      }
+    }
     streams.add(result)
     result
   }
