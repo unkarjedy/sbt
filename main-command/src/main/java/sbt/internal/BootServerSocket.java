@@ -15,19 +15,22 @@ import java.io.OutputStream;
 import java.io.UnsupportedEncodingException;
 import java.net.StandardProtocolFamily;
 import java.net.UnixDomainSocketAddress;
+import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import sbt.internal.util.Terminal;
@@ -77,108 +80,162 @@ public class BootServerSocket implements AutoCloseable {
           r -> new Thread(r, "boot-server-socket-thread-" + threadId.getAndIncrement()));
   private final Set<ClientSocket> clientSockets = ConcurrentHashMap.newKeySet();
   private final Object lock = new Object();
-  private final LinkedBlockingQueue<ClientSocket> clientSocketReads = new LinkedBlockingQueue<>();
+  private final BootInput input = new BootInput();
   private final Path socketFile;
-  private final AtomicBoolean needInput = new AtomicBoolean(false);
+  private final long closeTimeoutNanos;
 
+  /**
+   * One producer owns source reads through retirement and handback; close only requests a stop.
+   * Handback covers consumed bytes. Unread input and delivery after output failure are
+   * unacknowledged.
+   */
   @SuppressWarnings("deprecation")
   private class ClientSocket implements AutoCloseable {
     private final InputStream in;
     private final OutputStream out;
+    private final Closeable stopInput;
     private final Closeable closeable;
-    final AtomicBoolean alive = new AtomicBoolean(true);
-    final Future<?> future;
-    private final LinkedBlockingQueue<Integer> bytes = new LinkedBlockingQueue<Integer>();
+    private final BootInput.Client client = input.register();
+    private final Object outputLock = new Object();
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final AtomicBoolean transportClosed = new AtomicBoolean(false);
+    private final AtomicBoolean outputFailed = new AtomicBoolean(false);
 
-    private ClientSocket(final InputStream in, final OutputStream out, final Closeable closeable) {
+    private ClientSocket(
+        final InputStream in,
+        final OutputStream out,
+        final Closeable stopInput,
+        final Closeable closeable) {
       this.in = in;
       this.out = out;
+      this.stopInput = stopInput;
       this.closeable = closeable;
-      clientSockets.add(this);
-      Future<?> f = null;
-      try {
-        f =
-            service.submit(
-                () -> {
-                  try {
-                    Terminal.console()
-                        .getLines()
-                        .foreach(
-                            l -> {
-                              try {
-                                write((l + System.lineSeparator()).getBytes("UTF-8"));
-                              } catch (final IOException e) {
-                              }
-                              return 0;
-                            });
-                    while (alive.get()) {
-                      try {
-                        synchronized (needInput) {
-                          while (!needInput.get() && alive.get()) needInput.wait();
-                        }
-                        if (alive.get()) {
-                          out.write(5);
-                          int b = in.read();
-                          if (b != -1) {
-                            bytes.put(b);
-                            clientSocketReads.put(ClientSocket.this);
-                          } else {
-                            // close() deregisters from clientSockets like the write
-                            // methods do; a dead entry left behind would block the
-                            // NO_BOOT_CLIENTS_CONNECTED signal in inputStream.read.
-                            alive.set(false);
-                            close();
-                          }
-                        }
+    }
 
-                      } catch (IOException e) {
-                        alive.set(false);
-                        close();
-                      }
-                    }
-                  } catch (final Exception ex) {
-                  }
-                });
+    private void start() {
+      try {
+        service.execute(this::run);
       } catch (final RejectedExecutionException e) {
-        alive.set(false);
+        finish(true);
       }
-      future = f;
+    }
+
+    private void run() {
+      boolean returnInput = true;
+      try {
+        replayOutput();
+        returnInput = readInput();
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      } catch (final IOException e) {
+        returnInput = false;
+      } finally {
+        finish(returnInput);
+      }
+    }
+
+    private void replayOutput() {
+      Terminal.console()
+          .getLines()
+          .foreach(
+              l -> {
+                write(
+                    (l + System.lineSeparator()).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                return 0;
+              });
+    }
+
+    /** Local shutdown permits handback; remote EOF leaves buffered input for server reads. */
+    private boolean readInput() throws IOException, InterruptedException {
+      while (input.awaitDemand(client)) {
+        synchronized (outputLock) {
+          if (closed.get()) break;
+          out.write(5);
+        }
+        final int b = in.read();
+        if (b == -1) return closed.get();
+        input.publish(client, b);
+      }
+      return true;
     }
 
     private void write(final int i) {
-      try {
-        if (alive.get()) out.write(i);
-      } catch (final IOException e) {
-        alive.set(false);
-        close();
+      synchronized (outputLock) {
+        try {
+          if (!closed.get()) out.write(i);
+        } catch (final IOException e) {
+          outputFailed.set(true);
+          close();
+        }
       }
     }
 
     private void write(final byte[] b) {
-      try {
-        if (alive.get()) out.write(b);
-      } catch (final IOException e) {
-        alive.set(false);
-        close();
-      }
+      write(b, 0, b.length);
     }
 
     private void write(final byte[] b, final int offset, final int len) {
-      try {
-        if (alive.get()) out.write(b, offset, len);
-      } catch (final IOException e) {
-        alive.set(false);
-        close();
+      synchronized (outputLock) {
+        try {
+          if (!closed.get()) out.write(b, offset, len);
+        } catch (final IOException e) {
+          outputFailed.set(true);
+          close();
+        }
       }
     }
 
     private void flush() {
+      synchronized (outputLock) {
+        try {
+          if (!closed.get()) out.flush();
+        } catch (final IOException e) {
+          outputFailed.set(true);
+          close();
+        }
+      }
+    }
+
+    @SuppressWarnings("EmptyCatchBlock")
+    private void finish(final boolean returnInput) {
+      // Cancellation ends acquisition, but must not interrupt the final return frame on a channel.
+      final boolean interrupted = Thread.interrupted();
+      closed.set(true);
+      input.retire(client);
       try {
-        out.flush();
+        // EOF/error cleanup must close the transport without waiting behind a blocked writer.
+        if (returnInput) returnPendingInput();
       } catch (final IOException e) {
-        alive.set(false);
-        close();
+        // Handback is unacknowledged; retrying a partial frame could duplicate delivered bytes.
+      } finally {
+        // Keep retiring clients in shutdown snapshots until their transport can release any writer.
+        closeTransport();
+        clientSockets.remove(this);
+        if (interrupted) Thread.currentThread().interrupt();
+      }
+    }
+
+    /** A broadcast can fail while we wait for this lock; check health before claiming bytes. */
+    private void returnPendingInput() throws IOException {
+      synchronized (outputLock) {
+        if (!outputFailed.get()) {
+          final List<Integer> pending = input.claimPending(client);
+          out.write(2);
+          for (final int b : pending) out.write(b);
+          out.write(3);
+          out.flush();
+        }
+      }
+    }
+
+    /** Normal completion and forced shutdown share this path, which never acquires outputLock. */
+    @SuppressWarnings("EmptyCatchBlock")
+    private void closeTransport() {
+      if (transportClosed.compareAndSet(false, true)) {
+        try {
+          closeable.close();
+        } catch (final IOException e) {
+        }
       }
     }
 
@@ -186,25 +243,60 @@ public class BootServerSocket implements AutoCloseable {
     @Override
     public void close() {
       if (closed.compareAndSet(false, true)) {
-        if (alive.get()) {
-          write(2);
-          bytes.forEach(this::write);
-          bytes.clear();
-          write(3);
-          flush();
-        }
-        alive.set(false);
-        if (future != null) future.cancel(true);
+        input.stop(client);
         try {
-          closeable.close();
+          // Interrupting the socket read closes both halves. Half-close input so the producer can
+          // publish its last consumed byte and still write the handback frame.
+          stopInput.close();
         } catch (final IOException e) {
         }
-        clientSockets.remove(this);
       }
     }
   }
 
-  private final Object writeLock = new Object();
+  /**
+   * The stream and half-close dependencies are separate primarily so tests can gate source reads
+   * and shutdown. stopInput must wake a pending read without closing output; closeable closes both.
+   */
+  AutoCloseable attach(
+      final InputStream in,
+      final OutputStream out,
+      final Closeable stopInput,
+      final Closeable closeable)
+      throws IOException {
+    final ClientSocket client;
+    synchronized (input) {
+      if (closed.get()) {
+        client = null;
+      } else {
+        client = new ClientSocket(in, out, stopInput, closeable);
+        clientSockets.add(client);
+      }
+    }
+    if (client == null) {
+      closeable.close();
+      return () -> {};
+    }
+    client.start();
+    return client;
+  }
+
+  /**
+   * Blocking SocketChannels support concurrent read/write, but Channels adapters share
+   * blockingLock. Read the channel directly so waiting for input cannot block prompts or other
+   * client output.
+   */
+  static InputStream socketInput(final SocketChannel channel) {
+    return new InputStream() {
+      private final ByteBuffer byteBuffer = ByteBuffer.allocate(1);
+
+      @Override
+      public synchronized int read() throws IOException {
+        byteBuffer.clear();
+        return channel.read(byteBuffer) == -1 ? -1 : byteBuffer.get(0) & 0xff;
+      }
+    };
+  }
 
   public InputStream inputStream() {
     return inputStream;
@@ -214,23 +306,14 @@ public class BootServerSocket implements AutoCloseable {
       new InputStream() {
         @Override
         public int read() {
-          if (clientSockets.isEmpty()) return Terminal.NO_BOOT_CLIENTS_CONNECTED();
           try {
-            synchronized (needInput) {
-              needInput.set(true);
-              needInput.notifyAll();
-            }
-            ClientSocket clientSocket = clientSocketReads.take();
-            return clientSocket.bytes.take();
+            return input.read();
           } catch (final InterruptedException e) {
             return -1;
-          } finally {
-            synchronized (needInput) {
-              needInput.set(false);
-            }
           }
         }
       };
+
   private final OutputStream outputStream =
       new OutputStream() {
         @Override
@@ -271,7 +354,7 @@ public class BootServerSocket implements AutoCloseable {
           try {
             final SocketChannel sc = serverChannel.accept();
             if (sc != null) {
-              new ClientSocket(Channels.newInputStream(sc), Channels.newOutputStream(sc), sc);
+              attach(socketInput(sc), Channels.newOutputStream(sc), sc::shutdownInput, sc);
             }
           } catch (final IOException e) {
             running.set(false);
@@ -281,6 +364,16 @@ public class BootServerSocket implements AutoCloseable {
 
   public BootServerSocket(final AppConfiguration configuration, final long farmHash)
       throws ServerAlreadyBootingException, IOException {
+    this(configuration, farmHash, 5000);
+  }
+
+  /** The grace period is injectable so tests can expire shutdown after a gated output stall. */
+  BootServerSocket(
+      final AppConfiguration configuration, final long farmHash, final long closeTimeoutMillis)
+      throws ServerAlreadyBootingException, IOException {
+    if (closeTimeoutMillis < 0)
+      throw new IllegalArgumentException("Negative shutdown grace period");
+    closeTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(closeTimeoutMillis);
     final Path base = configuration.baseDirectory().toPath().toRealPath();
     final String socketPath = socketLocation(base, farmHash);
     final Path target = Paths.get(socketPath).getParent();
@@ -304,14 +397,19 @@ public class BootServerSocket implements AutoCloseable {
     return "sbt-load" + farmHash;
   }
 
+  /** Allows five seconds for input handback, then closes stalled peers to finish shutdown. */
   @SuppressWarnings("EmptyCatchBlock")
   @Override
   public void close() {
     if (closed.compareAndSet(false, true)) {
-      // avoid concurrent modification exception
-      clientSockets.forEach(ClientSocket::close);
+      running.set(false);
+      final List<ClientSocket> clients;
+      synchronized (input) {
+        input.close();
+        clients = new ArrayList<>(clientSockets);
+      }
+      clients.forEach(ClientSocket::close);
       if (acceptFuture != null) acceptFuture.cancel(true);
-      service.shutdownNow();
       try {
         serverChannel.close();
       } catch (final IOException e) {
@@ -320,6 +418,33 @@ public class BootServerSocket implements AutoCloseable {
         if (socketFile != null) Files.deleteIfExists(socketFile);
       } catch (final IOException e) {
       }
+      finishClients(clients);
+    }
+  }
+
+  private void finishClients(final List<ClientSocket> clients) {
+    service.shutdown();
+    final long start = System.nanoTime();
+    boolean interrupted = false;
+    try {
+      while (!service.isTerminated()) {
+        final long remaining = closeTimeoutNanos - (System.nanoTime() - start);
+        if (remaining <= 0) {
+          // A producer can wait behind a broadcast's output lock. Close the socket first to release
+          // that writer; interrupting the producer alone cannot release a monitor wait.
+          clients.forEach(ClientSocket::closeTransport);
+          service.shutdownNow();
+          break;
+        }
+        try {
+          service.awaitTermination(remaining, TimeUnit.NANOSECONDS);
+        } catch (final InterruptedException e) {
+          // Finish bounded cleanup without interrupting the reader that owns the return frame.
+          interrupted = true;
+        }
+      }
+    } finally {
+      if (interrupted) Thread.currentThread().interrupt();
     }
   }
 
